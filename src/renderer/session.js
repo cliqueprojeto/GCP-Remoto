@@ -54,38 +54,57 @@
   }
 
   function connect() {
-    S.ended = false; S.connected = false; S.accepted = null; S.hello = null;
+    teardown();
+    S.ended = false;
     cover('busy', 'Conectando…', `Localizando ${formatId(S.params.id)}.`);
     setStatus('');
-    if (S.peer) { try { S.peer.destroy(); } catch (_) {} }
     const peer = S.peer = new Peer(GProto.peerOptions(S.settings));
-    const timeout = setTimeout(() => { if (!S.hello && !S.ended) fail('Sem resposta', 'O computador remoto não respondeu. Verifique se o GCP Remoto está aberto nele e conectado à internet.'); }, 30000);
+    const current = () => S.peer === peer && !S.ended;
+    const remoteId = PEER_PREFIX + S.params.id;
+    const resumeSignaling = () => {
+      clearTimeout(S.signalingTimer);
+      S.signalingTimer = setTimeout(() => {
+        if (current() && peer.disconnected && !peer.destroyed) peer.reconnect();
+      }, 2000);
+    };
+    S.connectTimer = setTimeout(() => {
+      fail('Sem resposta', 'O computador remoto não respondeu. Verifique se o GCP Remoto está aberto e conectado.');
+    }, 30000);
     peer.on('open', () => {
+      if (!current()) return;
+      clearTimeout(S.signalingTimer);
+      if (S.conn) { if (S.accepted) openAuxChannels(); return; }
       $('#cv-text').textContent = 'Estabelecendo conexão segura…';
-      const conn = S.conn = peer.connect(PEER_PREFIX + S.params.id, { reliable: true, serialization: 'binary', metadata: { v: PROTO_VERSION } });
-      conn.on('data', onMessage);
-      conn.on('close', () => { clearTimeout(timeout); if (!S.ended) fail('Conexão encerrada', S.connected ? 'A sessão foi encerrada.' : 'O computador remoto fechou a conexão.'); });
-      conn.on('error', () => {});
+      const conn = S.conn = peer.connect(remoteId, { reliable: true, serialization: 'binary', metadata: { v: PROTO_VERSION } });
+      const lost = () => {
+        if (current()) fail('Conexão encerrada', 'O canal de controle foi interrompido. Você pode tentar reconectar.');
+      };
+      S.stopWatchingData = GProto.watchTransport(conn.peerConnection, lost);
+      conn.on('data', (m) => { if (current()) onMessage(m, peer).catch(() => lost()); });
+      conn.on('close', lost);
+      conn.on('error', lost);
     });
     peer.on('call', (call) => {
-      if (!S.token || !call.metadata || call.metadata.token !== S.token) { call.close(); return; }
-      if (call.metadata.kind === 'voice') { voice().answer(call); toast(`${S.hello ? S.hello.name : 'O outro lado'} iniciou a conversa por voz. Clique no microfone para responder.`, 'info', 6000); return; }
-      S.call = call;
-      call.answer(undefined, { sdpTransform: (sdp) => GProto.tuneSdp(sdp, { start: 3000, min: 800, max: 20000 }) });
-      call.on('stream', (stream) => {
-        lowLatency(call);
-        video.srcObject = stream;
-        video.muted = false;
-        video.play().catch(() => { video.muted = true; video.play(); });
-      });
-      call.on('close', () => { if (!S.ended) fail('Transmissão encerrada', 'O vídeo da tela remota foi interrompido.'); });
-      watchStats();
+      if (!current() || call.peer !== remoteId || !call.metadata?.token) { call.close(); return; }
+      if (call.metadata.kind === 'voice') {
+        if (!S.connected || call.metadata.token !== S.token) { call.close(); return; }
+        voice().answer(call);
+        toast(`${S.hello.name} iniciou a conversa por voz. Clique no microfone para responder.`, 'info', 6000);
+        return;
+      }
+      if (S.token) answerVideo(call);
+      else if (S.hello && !S.pendingCall) S.pendingCall = call;
+      else call.close();
     });
+    peer.on('disconnected', () => { if (current() && S.conn?.open) resumeSignaling(); });
     peer.on('error', (err) => {
-      clearTimeout(timeout);
-      if (S.ended) return;
+      if (!current()) return;
+      if (S.conn?.open && (GProto.SIGNALING_ERRORS.has(err.type) || err.type === 'unavailable-id')) {
+        resumeSignaling();
+        return;
+      }
       const msg = {
-        'peer-unavailable': ['Computador não encontrado', 'O ID está incorreto ou o computador está desligado/offline.'],
+        'peer-unavailable': ['Computador não encontrado', 'O ID está incorreto ou o computador está offline.'],
         'network': ['Sem conexão', 'Não foi possível alcançar o servidor. Verifique sua internet.'],
         'server-error': ['Servidor indisponível', 'O servidor de conexão não respondeu. Tente novamente.'],
         'socket-error': ['Sem conexão', 'Falha de rede ao contatar o servidor.'],
@@ -93,6 +112,53 @@
       }[err.type] || ['Erro de conexão', err.message || String(err.type)];
       fail(msg[0], msg[1]);
     });
+  }
+
+  function answerVideo(call) {
+    if (call.metadata.token !== S.token || S.call) { call.close(); return; }
+    S.call = call;
+    const current = () => S.call === call && !S.ended;
+    const lost = () => {
+      if (current()) fail('Transmissão encerrada', 'O vídeo da tela remota foi interrompido. Tente reconectar.');
+    };
+    call.on('stream', (stream) => {
+      if (!current()) return;
+      if (video.srcObject === stream) return;
+      video.srcObject = stream;
+      const track = stream.getVideoTracks()[0];
+      if (!track) { lost(); return; }
+      track.addEventListener('mute', () => {
+        if (!current()) return;
+        clearTimeout(S.mutedTimer);
+        S.mutedTimer = setTimeout(lost, 15000);
+      });
+      track.addEventListener('unmute', () => { if (current()) clearTimeout(S.mutedTimer); });
+      track.addEventListener('ended', lost);
+      if (S.frameCallback != null) video.cancelVideoFrameCallback(S.frameCallback);
+      S.frameCallback = video.requestVideoFrameCallback(() => {
+        S.frameCallback = null;
+        if (!current()) return;
+        clearTimeout(S.videoTimer);
+        if (S.connected) return;
+        S.connected = true;
+        S.since = Date.now();
+        S.noticeShown = false;
+        cover('hide');
+        layout();
+        updateModeUI();
+        gcp.invoke('session:connected', { id: S.params.id, name: S.hello.name, os: S.accepted.os });
+      });
+      video.muted = false;
+      video.play().catch(() => {
+        if (!current()) return;
+        video.muted = true;
+        video.play().catch(lost);
+      });
+    });
+    call.on('close', lost);
+    call.on('error', lost);
+    call.answer(undefined, { sdpTransform: (sdp) => GProto.tuneSdp(sdp, { start: 3000, min: 800, max: 20000 }) });
+    S.stopWatchingVideo = GProto.watchTransport(call.peerConnection, lost);
   }
 
   function endNotice(body) {
@@ -103,24 +169,53 @@
     gcp.invoke('notice:info', { tone: 'warn', title: 'Sessão desconectada', body, meta: [`${S.hello ? S.hello.name : S.params.name} · ${formatId(S.params.id)}`, `duração ${dur}`], ms: 9000 });
   }
 
-  // Exibe cada quadro assim que chega: sem buffer de espera (jitter buffer = 0)
-  function lowLatency(call) {
-    const pc = call && call.peerConnection; if (!pc) return;
-    const apply = () => pc.getReceivers().forEach(r => {
-      try { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0; } catch (_) {}
-      try { if ('playoutDelayHint' in r) r.playoutDelayHint = 0; } catch (_) {}
-    });
-    apply(); setTimeout(apply, 1000); setTimeout(apply, 4000);
+  function teardown() {
+    const peer = S.peer;
+    S.peer = null;
+    clearTimeout(S.connectTimer);
+    clearTimeout(S.authTimer);
+    clearInterval(S.authHeartbeat);
+    clearTimeout(S.videoTimer);
+    clearTimeout(S.mutedTimer);
+    clearTimeout(S.signalingTimer);
+    clearInterval(S.statTimer);
+    clearInterval(S.clipTimer);
+    clearTimeout(moveTimer);
+    moveTimer = 0;
+    pendingMove = null;
+    window.removeEventListener('focus', pushClipboard);
+    S.stopWatchingData?.();
+    S.stopWatchingVideo?.();
+    S.stopWatchingData = S.stopWatchingVideo = null;
+    if (S.frameCallback != null) video.cancelVideoFrameCallback(S.frameCallback);
+    S.frameCallback = null;
+    voiceObj?.end();
+    voiceObj = null;
+    transfers.abortIncoming();
+    // Feche explicitamente os canais antes de destruir o PeerJS.
+    for (const connection of [S.pendingCall, S.call, S.inputConn, S.filesConn, S.conn]) connection?.close();
+    peer?.destroy();
+    video.pause();
+    video.srcObject = null;
+    S.pendingCall = S.call = S.inputConn = S.filesConn = S.conn = null;
+    S.connected = S.authenticating = false;
+    S.token = S.hello = S.accepted = S.rtt = S.typedPassword = S.lastClip = null;
+    S.screens = [];
+    S.screen = S.effects = null;
+    S.remotePerms = {};
+    S.pressed.clear();
+    lastBytes = lastTs = 0;
   }
 
   function fail(title, text) {
     if (S.ended) return;
-    S.ended = true;
     endNotice(text);
-    setStatus('err');
     releaseKeys();
+    S.ended = true;
+    teardown();
+    setStatus('err');
+    updateModeUI();
     cover('ended', title, text);
-    try { S.call && S.call.close(); } catch (_) {}
   }
 
   $('#cv-retry').onclick = () => connect();
@@ -128,13 +223,23 @@
 
   // ---------- Autenticação ----------
   async function authenticate(password) {
-    const h = S.hello;
+    const h = S.hello, conn = S.conn;
+    if (!h || !conn?.open || S.authenticating) return;
+    S.authenticating = true;
+    clearTimeout(S.authTimer);
+    if (h.authHeartbeat) {
+      clearInterval(S.authHeartbeat);
+      S.authHeartbeat = setInterval(() => send({ t: 'ping', ts: performance.now() }), 2000);
+    }
+    S.authTimer = setTimeout(() => fail('Sem resposta ao pedido de acesso', 'O computador remoto não confirmou o acesso a tempo.'), 135000);
     if (password) {
       S.typedPassword = password;
-      send({ t: 'auth', proof: await GProto.makeProof(h.nonce, h.salt, password), name: S.settings.displayName, os: S.info.platform, osLabel: S.info.osLabel });
+      const proof = await GProto.makeProof(h.nonce, h.salt, password);
+      if (S.conn !== conn || S.ended) return;
+      send({ t: 'auth', proof, authHeartbeat: !!h.authHeartbeat, name: S.settings.displayName, os: S.info.platform, osLabel: S.info.osLabel });
       cover('busy', 'Verificando senha…', '');
     } else {
-      send({ t: 'auth', request: true, name: S.settings.displayName, os: S.info.platform, osLabel: S.info.osLabel });
+      send({ t: 'auth', request: true, authHeartbeat: !!h.authHeartbeat, name: S.settings.displayName, os: S.info.platform, osLabel: S.info.osLabel });
       cover('busy', 'Aguardando aceite…', `${h.name} precisa aceitar a conexão no computador remoto.`);
     }
   }
@@ -144,10 +249,11 @@
   $('#pw-request').onclick = () => authenticate(null);
 
   // ---------- Mensagens ----------
-  async function onMessage(m) {
+  async function onMessage(m, peer) {
     if (!m || typeof m !== 'object') return;
     switch (m.t) {
       case 'hello': {
+        clearTimeout(S.connectTimer);
         const first = !S.hello;
         S.hello = m;
         $('#who-name').textContent = S.params.name !== S.params.id ? S.params.name : m.name;
@@ -158,13 +264,21 @@
         break;
       }
       case 'auth-fail':
+        clearTimeout(S.authTimer);
+        clearInterval(S.authHeartbeat);
+        S.authenticating = false;
         cover('password', 'Senha incorreta', m.reason || 'Tente novamente.');
         $('#pw-input').select();
         break;
       case 'denied': fail('Acesso recusado', 'A pessoa do outro lado recusou a conexão.'); break;
       case 'busy': fail('Computador ocupado', `${m.name || 'O computador'} já está em outra sessão.`); break;
       case 'error': fail('Erro no computador remoto', m.message); break;
-      case 'accepted': return onAccepted(m);
+      case 'sharing':
+        clearTimeout(S.authTimer);
+        S.authTimer = setTimeout(() => fail('Compartilhamento pendente', 'A captura não foi confirmada a tempo no computador remoto.'), 125000);
+        cover('busy', 'Preparando a tela remota…', m.wayland ? 'A pessoa do outro lado precisa escolher uma tela inteira no seletor do sistema.' : '');
+        break;
+      case 'accepted': if (!S.accepted) return onAccepted(m, peer); break;
       case 'notice': toast(m.message, 'info', 6000); break;
       case 'perms':
         S.remotePerms = m.perms;
@@ -175,7 +289,7 @@
         if (S.settings.session.syncClipboard && typeof m.text === 'string') { S.lastClip = m.text; gcp.invoke('clipboard:write', m.text); }
         break;
       case 'chat': addChat(S.hello ? S.hello.name : 'Remoto', m.text, false); break;
-      case 'pong': S.rtt = Math.round(performance.now() - m.ts); break;
+      case 'pong': S.lastPong = Date.now(); S.rtt = Math.round(performance.now() - m.ts); break;
       case 'screen-changed': S.screen = m.id; buildScreensMenu(); break;
       case 'effects': S.effects = m.effects; buildFxMenu(); break;
       case 'fs-list': onRemoteList(m); break;
@@ -184,27 +298,47 @@
     }
   }
 
-  async function onAccepted(m) {
-    S.accepted = m; S.token = m.token; S.connected = true; S.since = Date.now(); S.noticeShown = false;
+  async function onAccepted(m, peer) {
+    clearTimeout(S.authTimer);
+    clearInterval(S.authHeartbeat);
+    S.accepted = m;
+    S.token = m.token;
     S.screens = m.screens || []; S.screen = m.screen; S.effects = m.effects; S.remotePerms = m.perms;
-    cover('busy', 'Conectado!', 'Recebendo a tela remota…');
-    setStatus('ok');
-    gcp.invoke('session:connected', { id: S.params.id, name: S.hello.name, os: m.os });
-    if ($('#pw-save').checked && S.typedPassword) {
-      await gcp.invoke('session:save-favorite', { id: S.params.id, name: $('#pw-name').value.trim() || S.hello.name, password: S.typedPassword });
-      toast('Salvo nos favoritos — da próxima vez é só um clique.', 'ok');
+    cover('busy', 'Recebendo a tela remota…', 'Aguardando o primeiro quadro de vídeo.');
+    setStatus('');
+    S.videoTimer = setTimeout(() => {
+      fail('A tela remota não chegou', 'Confira se o compartilhamento continua ativo no outro computador e tente reconectar.');
+    }, 25000);
+    if (S.pendingCall) {
+      const call = S.pendingCall;
+      S.pendingCall = null;
+      answerVideo(call);
     }
-    S.filesConn = S.peer.connect(PEER_PREFIX + S.params.id, { label: 'files', reliable: true, serialization: 'raw', metadata: { token: S.token } });
-    // canal rápido para o mouse: sem ordem garantida (movimentos antigos não seguram os novos)
-    S.inputConn = S.peer.connect(PEER_PREFIX + S.params.id, { label: 'input', reliable: false, serialization: 'json', metadata: { token: S.token } });
     S.moveSeq = 0;
-    S.filesConn.on('data', (msg) => transfers.handle(msg));
+    openAuxChannels();
     buildScreensMenu(); buildFxMenu(); buildQualityMenu();
     updateModeUI();
-    if (m.wayland) toast('O computador remoto usa Wayland: lá pode aparecer um pedido de permissão do sistema.', 'info', 7000);
-    video.addEventListener('loadedmetadata', () => { cover('hide'); layout(); }, { once: true });
-    setTimeout(() => { if (!$('#cover').classList.contains('hidden') && video.srcObject) { cover('hide'); layout(); } }, 4000);
     clipboardLoop();
+    watchStats();
+    if ($('#pw-save').checked && S.typedPassword) {
+      await gcp.invoke('session:save-favorite', { id: S.params.id, name: $('#pw-name').value.trim() || S.hello.name, password: S.typedPassword }).catch(() => {});
+      if (S.peer === peer) toast('Salvo nos favoritos — da próxima vez é só um clique.', 'ok');
+    }
+  }
+
+  function openAuxChannels() {
+    if (!S.peer?.open) return;
+    const id = PEER_PREFIX + S.params.id;
+    const metadata = { token: S.token };
+    if (!S.filesConn) {
+      const conn = S.filesConn = S.peer.connect(id, { label: 'files', reliable: true, serialization: 'raw', metadata });
+      conn.on('data', (msg) => { if (S.filesConn === conn && !S.ended) transfers.handle(msg); });
+      conn.on('close', () => { if (S.filesConn === conn) { transfers.abortIncoming(); S.filesConn = null; } });
+    }
+    if (!S.inputConn) {
+      const conn = S.inputConn = S.peer.connect(id, { label: 'input', reliable: false, serialization: 'json', metadata });
+      conn.on('close', () => { if (S.inputConn === conn) S.inputConn = null; });
+    }
   }
 
   // ---------- Layout / exibição ----------
@@ -408,12 +542,13 @@
   // ---------- Área de transferência (texto) ----------
   async function pushClipboard() {
     if (!S.settings.session.syncClipboard || !S.connected) return;
+    const conn = S.conn;
     const text = await gcp.invoke('clipboard:read');
-    if (text && text !== S.lastClip && text.length < 1_000_000) { S.lastClip = text; send({ t: 'clip', text }); }
+    if (S.conn === conn && text && text !== S.lastClip && text.length < 1_000_000) { S.lastClip = text; send({ t: 'clip', text }); }
   }
   function clipboardLoop() {
     window.addEventListener('focus', pushClipboard);
-    setInterval(() => { if (document.hasFocus()) pushClipboard(); }, 1200);
+    S.clipTimer = setInterval(() => { if (document.hasFocus()) pushClipboard(); }, 1200);
   }
 
   // ---------- Desenho ----------
@@ -539,7 +674,7 @@
     S.ended = true;
     releaseKeys();
     send({ t: 'bye' });
-    setTimeout(() => gcp.invoke('win:close'), 150);
+    setTimeout(() => { teardown(); gcp.invoke('win:close'); }, 150);
   }
 
   async function screenshot() {
@@ -659,7 +794,11 @@
 
   function buildScreensMenu() {
     const m = $('#m-screens');
-    if (!S.screens.length) { m.innerHTML = `<h4>Monitores</h4><div class="mi">Aguardando conexão…</div>`; return; }
+    if (!S.screens.length) {
+      const text = S.accepted?.wayland ? 'Para trocar de tela, reconecte e escolha outra no computador acessado.' : 'Aguardando conexão…';
+      m.innerHTML = `<h4>Monitores</h4><div class="mi">${text}</div>`;
+      return;
+    }
     m.innerHTML = `<h4>Monitores remotos</h4>` + S.screens.map((s, i) => mi(`${s.name || 'Tela ' + (i + 1)} · ${s.width}×${s.height}`, `data-s="${esc(s.id)}"`, { ic: 'monitor', sel: s.id === S.screen })).join('') +
       `<div class="mdiv"></div>${mi('Próximo monitor', 'data-next', { ic: 'arrowRight', right: S.settings.shortcuts.nextMonitor })}`;
     $$('[data-s]', m).forEach(b => b.onclick = () => { send({ t: 'screen', id: b.dataset.s }); closeMenus(); });
@@ -695,11 +834,17 @@
   // ---------- Estatísticas ----------
   let lastBytes = 0, lastTs = 0;
   function watchStats() {
-    clearInterval(S.statTimer);
+    const peer = S.peer;
+    S.lastPong = Date.now();
     S.statTimer = setInterval(async () => {
+      if (Date.now() - S.lastPong > GProto.HEARTBEAT_TIMEOUT) {
+        fail('O computador remoto parou de responder', 'Tente reconectar para abrir uma nova sessão.');
+        return;
+      }
       send({ t: 'ping', ts: performance.now() });
       const pc = S.call && S.call.peerConnection; if (!pc) return;
-      const stats = await pc.getStats();
+      const stats = await pc.getStats().catch(() => null);
+      if (!stats || S.peer !== peer || S.ended) return;
       let fps = 0, w = 0, h = 0, kbps = 0, relay = false, codec = '', hwDec = '';
       stats.forEach(r => {
         if (r.type === 'inbound-rtp' && r.kind === 'video') {

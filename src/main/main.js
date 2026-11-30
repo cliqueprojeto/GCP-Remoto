@@ -5,7 +5,7 @@ const os = require('os');
 const crypto = require('crypto');
 const {
   app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, screen, desktopCapturer,
-  session, clipboard, dialog, shell, Notification, globalShortcut
+  session, clipboard, dialog, shell, Notification, globalShortcut, webContents
 } = require('electron');
 const { Store, DEFAULT_SHORTCUTS } = require('./store');
 const { InputController, isWayland } = require('./input');
@@ -60,8 +60,7 @@ let store, input, overlay, notices, tray, mainWin = null;
 let lastUpdate = null;
 let quitting = false;
 let sessionPassword = '';
-let pendingSourceId = null;
-let pendingAudio = false;
+const captureSelections = new WeakMap();
 const sessionParams = new Map();      // webContents.id -> {id, password, name}
 const challenges = new Map();         // nonce -> expiry
 let authFailures = [];
@@ -113,6 +112,13 @@ function showMain() {
 }
 
 function openSessionWindow(params) {
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (sessionParams.get(w.webContents.id)?.id !== params.id) continue;
+    if (w.isMinimized()) w.restore();
+    w.show();
+    w.focus();
+    return w;
+  }
   const w = new BrowserWindow({
     width: 1280, height: 800, minWidth: 640, minHeight: 420,
     title: `GCP Remoto — ${params.name || params.id}`, icon: ICON, backgroundColor: '#1b1b1f',
@@ -217,7 +223,10 @@ process.on('uncaughtException', (e) => logLine('[erro]', e));
 process.on('unhandledRejection', (e) => logLine('[promessa]', e));
 app.on('render-process-gone', (_e, wc, details) => {
   logLine('[janela encerrada]', details);
-  if (mainWin && !mainWin.isDestroyed() && wc === mainWin.webContents && details.reason !== 'clean-exit') setTimeout(() => mainWin && mainWin.reload(), 800);
+  if (mainWin && !mainWin.isDestroyed() && wc === mainWin.webContents) {
+    input?.close();
+    if (details.reason !== 'clean-exit') setTimeout(() => mainWin && mainWin.reload(), 800);
+  }
 });
 app.on('child-process-gone', (_e, details) => logLine('[processo]', details));
 
@@ -402,11 +411,19 @@ function registerIpc() {
       return { id: s.id, name: s.name || `Tela ${i + 1}`, displayId: String(d.id), width: Math.round(d.bounds.width * d.scaleFactor), height: Math.round(d.bounds.height * d.scaleFactor), thumb: s.thumbnail.toDataURL() };
     });
   });
-  h('capture:select', (_e, sourceId, audio) => { pendingSourceId = sourceId; pendingAudio = !!audio; return true; });
+  h('capture:select', (e, sourceId, audio) => {
+    captureSelections.set(e.sender, { sourceId, audio: !!audio });
+  });
+  h('capture:wayland', async (e) => {
+    if (!isWayland || e.sender !== mainWin?.webContents) throw new Error('Captura Wayland indisponível');
+    showMain();
+    await e.sender.executeJavaScript('Host.selectWaylandStream()', true);
+  });
 
   h('input:prepare', async () => { await input.prepare(); return input.info(); });
   ipcMain.on('input:event', (_e, ev) => input.handle(ev));
   h('input:release', () => input.releaseAll());
+  h('input:close', () => input.close());
 
   // ---- Camada sobre a tela / efeitos / widget ----
   h('overlay:session', (_e, info) => { overlay.setSession(info); updateTray(info); return true; });
@@ -503,7 +520,8 @@ function registerIpc() {
     });
   });
   h('update:page', () => shell.openExternal('https://github.com/cliqueprojeto/GCP-Remoto/releases/latest'));
-  h('notice:request', (_e, payload) => notices.request(payload));
+  h('notice:request', (e, payload) => notices.request(payload, e.sender));
+  h('notice:dismiss-request', (e, id) => notices.dismissRequest(e.sender, id));
   h('notice:info', (_e, payload) => { notices.info(payload); return true; });
   h('notice:progress', (e, id, payload) => { notices.progress(String(id), payload, e.sender); return true; });
   h('notice:cancel', (_e, id) => { notices.cancelProgress(String(id)); return true; });
@@ -553,7 +571,8 @@ async function smokeTest() {
 
 app.whenReady().then(() => {
   store = new Store();
-  input = new InputController(store);
+  input = new InputController();
+  input.onClosed = () => mainWin?.webContents.send('input:lost');
   overlay = new OverlayManager({ store, preload: path.join(__dirname, 'preload.js'), page: path.join(RENDERER, 'overlay.html'), widgetPage: path.join(RENDERER, 'widget.html') });
   input.onClick = (b) => overlay.remoteClick(b);
   overlay.onEffectsChanged = () => syncGlobalShortcuts();
@@ -561,16 +580,23 @@ app.whenReady().then(() => {
   regenPassword();
   registerIpc();
 
-  session.defaultSession.setDisplayMediaRequestHandler(async (_req, callback) => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+    const wc = request.frame && webContents.fromFrame(request.frame);
+    if (!wc || wc !== mainWin?.webContents) { callback({}); return; }
+    const selection = captureSelections.get(wc);
+    captureSelections.delete(wc);
+    let result = {};
     try {
-      const sources = await desktopCapturer.getSources({ types: ['screen'] });
-      const src = sources.find(s => s.id === pendingSourceId) || sources[0];
-      const res = { video: src };
-      if (pendingAudio && process.platform === 'win32') res.audio = 'loopback';
-      callback(res);
-    } catch (e) {
-      callback({});
-    }
+      // PipeWire abre o seletor do sistema durante a enumeração. Use a fonte
+      // devolvida pelo portal, sem enumerar monitores antes desta chamada.
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+      const source = selection?.sourceId ? sources.find(s => s.id === selection.sourceId) : sources[0];
+      if (source) {
+        result = { video: source };
+        if (request.audioRequested && selection?.audio && process.platform === 'win32') result.audio = 'loopback';
+      }
+    } catch (e) { logLine('[captura]', e.message); }
+    callback(result);
   });
   session.defaultSession.setPermissionRequestHandler((_wc, perm, cb) => cb(['media', 'display-capture', 'clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen'].includes(perm)));
 

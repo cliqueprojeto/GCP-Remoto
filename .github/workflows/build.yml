@@ -24,26 +24,40 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.v.outputs.tag }}
+      draft: ${{ steps.check.outputs.draft }}
     steps:
       - uses: actions/checkout@v4
       - id: v
         run: echo "tag=v$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
-      - name: Recriar a versão se ela apontar para outro commit
+      - name: Verificar a versão e preparar as notas
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.v.outputs.tag }}
         run: |
-          SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null || true)
+          set -euo pipefail
+          REF=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          SHA=$(awk '/\^\{\}$/ {print $1}' <<< "$REF")
+          if [ -z "$SHA" ]; then SHA=$(awk '{print $1}' <<< "$REF"); fi
           if [ -n "$SHA" ] && [ "$SHA" != "$GITHUB_SHA" ]; then
-            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" || true
+            echo "::error::A versão $TAG aponta para outro commit. Aumente a versão para publicar estas alterações."
+            exit 1
+          fi
+          DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo true)
+          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
+          awk -v version="${TAG#v}" '$0 == "## " version { show=1; next } /^## / { show=0 } show' HISTORICO.md > "$RUNNER_TEMP/gcp-release-notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/gcp-release-notes.md"; then
+            echo "::error::Faltam as notas para $TAG em HISTORICO.md."
+            exit 1
           fi
       - uses: softprops/action-gh-release@v2
+        if: steps.check.outputs.draft == 'true'
         with:
           tag_name: ${{ steps.v.outputs.tag }}
           name: GCP Remoto ${{ steps.v.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          draft: true
+          body_path: ${{ runner.temp }}/gcp-release-notes.md
 
   linux:
     name: Linux (.deb, .rpm, .pkg.tar.zst, AppImage)
@@ -71,6 +85,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.release.outputs.tag }}
+          draft: ${{ needs.release.outputs.draft == 'true' }}
+          fail_on_unmatched_files: true
           overwrite_files: true
           files: |
             dist/*.deb
@@ -110,6 +126,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.release.outputs.tag }}
+          draft: ${{ needs.release.outputs.draft == 'true' }}
+          fail_on_unmatched_files: true
           overwrite_files: true
           files: |
             dist/*.exe
@@ -184,8 +202,24 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.release.outputs.tag }}
+          draft: ${{ needs.release.outputs.draft == 'true' }}
+          fail_on_unmatched_files: true
           overwrite_files: true
           files: |
             dist/*.dmg
             dist/*.zip
             dist/SHA256SUMS-macOS-*.txt
+
+
+  publish:
+    name: Publicar instaladores testados
+    needs: [release, linux, windows, macos]
+    if: needs.release.outputs.draft == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publicar a versão
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false

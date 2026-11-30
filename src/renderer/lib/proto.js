@@ -38,6 +38,32 @@
     };
   }
 
+  const SIGNALING_ERRORS = new Set(['network', 'server-error', 'socket-error', 'socket-closed', 'disconnected']);
+  const HEARTBEAT_TIMEOUT = 35000;
+
+  function watchTransport(pc, onLost) {
+    if (!pc) return () => {};
+    let timer;
+    const check = () => {
+      const states = [pc.connectionState, pc.iceConnectionState];
+      if (states.some(s => s === 'failed' || s === 'closed')) onLost();
+      else if (states.includes('disconnected')) {
+        timer ??= setTimeout(onLost, 15000);
+      } else {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const dispose = () => {
+      clearTimeout(timer);
+      pc.removeEventListener('connectionstatechange', check);
+      pc.removeEventListener('iceconnectionstatechange', check);
+    };
+    pc.addEventListener('connectionstatechange', check);
+    pc.addEventListener('iceconnectionstatechange', check);
+    return dispose;
+  }
+
   function fmtBytes(n) {
     if (!n) return '0 B';
     const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
@@ -64,6 +90,7 @@
     }
 
     async waitDrain(conn) {
+      if (!conn.open) throw new Error('conexão encerrada');
       const dc = conn.dataChannel;
       while ((dc && dc.bufferedAmount > 8 * 1024 * 1024) || (conn.bufferSize || 0) > 64) {
         await new Promise(r => setTimeout(r, 15));
@@ -114,6 +141,10 @@
       }
     }
 
+    abortIncoming() {
+      for (const tid of this.incoming.keys()) this.cancel(tid);
+    }
+
     cancel(tid) {
       this.cancelled.add(tid);
       const inc = this.incoming.get(tid);
@@ -121,7 +152,7 @@
         // quem recebe cancela: avisa quem envia e descarta o que já chegou
         inc.aborted = true;
         try { this.getConn() && sendCtl(this.getConn(), { t: 'fx-cancel', tid }); } catch (_) {}
-        inc.chain.then(() => gcp.invoke('xfer:end', tid, { abort: true }));
+        inc.chain.catch(() => {}).then(() => gcp.invoke('xfer:end', tid, { abort: true })).catch(this.onError);
         this.incoming.delete(tid);
         this.onProgress({ tid, dir: 'in', label: inc.label, done: inc.done, total: inc.offer.total, state: 'error', error: 'Cópia cancelada.', purpose: inc.offer.purpose });
       }
@@ -266,5 +297,5 @@
     return { dir: p.dir, label: p.label, done: p.done, total: p.total, state: p.state, error: p.error, speed: Math.round(c.speed), eta: Math.round(eta), title, doneTitle, doneText, paths: canDesktop ? p.paths : null, canDesktop };
   }
 
-  root.GProto = { PEER_PREFIX, PROTO_VERSION, sha256hex, makeProof, peerOptions, fmtBytes, formatId, osName, Transfers, hardwareCodecs, tuneSdp, progressNotice, cachedHw: null };
+  root.GProto = { PEER_PREFIX, PROTO_VERSION, SIGNALING_ERRORS, HEARTBEAT_TIMEOUT, watchTransport, sha256hex, makeProof, peerOptions, fmtBytes, formatId, osName, Transfers, hardwareCodecs, tuneSdp, progressNotice, cachedHw: null };
 })(window);

@@ -1,5 +1,12 @@
 # Histórico de versões
 
+## 1.4.1
+
+- **BigLinux, Manjaro e Arch Linux com KDE Plasma (Wayland):** o compartilhamento abre diretamente o seletor do sistema. Escolha uma tela inteira. Se o aplicativo pedir permissão para controlar mouse e teclado, selecione a mesma tela no segundo pedido.
+- A janela de sessão aguarda o primeiro quadro antes de liberar a interação. Se o vídeo não chegar ou o sistema revogar a captura, o aplicativo informa a falha e permite tentar novamente.
+- Uma queda temporária no servidor de sinalização pode ser recuperada com a sessão ativa. Se a conexão de vídeo ou de controle for perdida, a sessão é liberada para uma nova tentativa.
+- O computador acessado reserva uma sessão por vez desde o pedido de acesso. O aviso é fechado se a pessoa que pediu sair, e abrir o mesmo ID novamente dá foco à janela existente.
+
 ## 1.4.0
 
 - macOS: versões para Apple Silicon (M1, M2, M3, M4…) e Intel, em DMG e ZIP, com assinatura local (ad hoc).

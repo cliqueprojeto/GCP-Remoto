@@ -77,66 +77,94 @@ class PortalBackend {
 
   async ready() {
     if (this.session) return true;
-    if (!this.starting) this.starting = this._start().catch(e => { this.starting = null; throw e; });
+    if (!this.starting) this.starting = this._start();
     return this.starting;
   }
 
-  async _request(iface, method, args, optionsIndex) {
+  async _request(iface, method, args, optionsIndex, signal) {
     const { Variant } = this.dbus;
+    const bus = this.bus;
     const token = 'gcp' + Math.random().toString(36).slice(2, 10);
-    const sender = this.bus.name.slice(1).replace(/\./g, '_');
+    const sender = bus.name.slice(1).replace(/\./g, '_');
     const reqPath = `/org/freedesktop/portal/desktop/request/${sender}/${token}`;
     args[optionsIndex].handle_token = new Variant('s', token);
     const rule = `type='signal',interface='org.freedesktop.portal.Request',member='Response',path='${reqPath}'`;
-    await this.bus._addMatch(rule);
-    return new Promise((resolve, reject) => {
-      const onMsg = (msg) => {
-        if (msg.path === reqPath && msg.member === 'Response') {
-          this.bus.removeListener('message', onMsg);
+    await bus._addMatch(rule);
+    let onMsg, onAbort;
+    try {
+      signal.throwIfAborted();
+      return await new Promise((resolve, reject) => {
+        onMsg = (msg) => {
+          if (msg.path !== reqPath) return;
           const [code, results] = msg.body;
           if (code !== 0) reject(new Error(code === 1 ? 'Permissão negada pelo usuário' : 'Portal recusou a solicitação'));
           else resolve(results);
-        }
-      };
-      this.bus.on('message', onMsg);
-      iface[method](...args).catch(err => { this.bus.removeListener('message', onMsg); reject(err); });
-    });
+        };
+        onAbort = () => {
+          this._closePortalObject(bus, reqPath, 'Request');
+          reject(signal.reason);
+        };
+        bus.on('message', onMsg);
+        signal.addEventListener('abort', onAbort, { once: true });
+        iface[method](...args).catch(reject);
+      });
+    } finally {
+      if (onMsg) bus.removeListener('message', onMsg);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      if (this.bus === bus) bus._removeMatch(rule).catch(() => {});
+    }
+  }
+
+  _closePortalObject(bus, path, type) {
+    bus.call(new this.dbus.Message({
+      destination: 'org.freedesktop.portal.Desktop', path,
+      interface: 'org.freedesktop.portal.' + type, member: 'Close'
+    })).catch(() => {});
   }
 
   async _start() {
     const { Variant } = this.dbus;
-    this.bus = this.dbus.sessionBus();
-    const obj = await this.bus.getProxyObject('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop');
-    this.rd = obj.getInterface('org.freedesktop.portal.RemoteDesktop');
-    this.sc = obj.getInterface('org.freedesktop.portal.ScreenCast');
-    const created = await this._request(this.rd, 'CreateSession', [{ session_handle_token: new Variant('s', 'gcps' + Date.now()) }], 0);
-    const session = created.session_handle.value;
-    const restore = this.store.get('waylandRestoreToken');
-    const devOpts = { types: new Variant('u', 3), persist_mode: new Variant('u', 2) };
-    if (restore) devOpts.restore_token = new Variant('s', restore);
-    await this._request(this.rd, 'SelectDevices', [session, devOpts], 1);
+    const controller = this.controller = new AbortController();
+    const { signal } = controller;
+    const bus = this.bus = this.dbus.sessionBus();
     try {
-      await this._request(this.sc, 'SelectSources', [session, { types: new Variant('u', 1), multiple: new Variant('b', true) }], 1);
-    } catch (_) { /* sem screencast: só movimento relativo */ }
-    const started = await this._request(this.rd, 'Start', [session, '', {}], 2);
-    if (started.restore_token) { this.store.data.waylandRestoreToken = started.restore_token.value; this.store.save(); }
-    this.streams = (started.streams ? started.streams.value : []).map(([node, props]) => ({
-      node,
-      pos: props.position ? props.position.value : [0, 0],
-      size: props.size ? props.size.value : null
-    }));
-    this.session = session;
-    return true;
+      const obj = await bus.getProxyObject('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop');
+      signal.throwIfAborted();
+      this.rd = obj.getInterface('org.freedesktop.portal.RemoteDesktop');
+      const sc = obj.getInterface('org.freedesktop.portal.ScreenCast');
+      const created = await this._request(this.rd, 'CreateSession', [{ session_handle_token: new Variant('s', 'gcps' + Date.now()) }], 0, signal);
+      signal.throwIfAborted();
+      const session = this.portalSession = created.session_handle.value;
+      const portal = await bus.getProxyObject('org.freedesktop.portal.Desktop', session);
+      signal.throwIfAborted();
+      portal.getInterface('org.freedesktop.portal.Session').once('Closed', () => {
+        if (this.controller !== controller) return;
+        const wasReady = !!this.session;
+        this.close();
+        if (wasReady) this.onClosed?.();
+      });
+      // Confirme a tela junto com o controle a cada sessão para não reutilizar
+      // um monitor diferente do escolhido na captura atual.
+      await this._request(this.rd, 'SelectDevices', [session, { types: new Variant('u', 3) }], 1, signal);
+      await this._request(sc, 'SelectSources', [session, { types: new Variant('u', 1), multiple: new Variant('b', false) }], 1, signal);
+      const started = await this._request(this.rd, 'Start', [session, '', {}], 2, signal);
+      signal.throwIfAborted();
+      const [stream] = started.streams?.value || [];
+      if ((started.devices?.value & 3) !== 3 || !stream?.[1].size) {
+        throw new Error('Selecione uma tela inteira e autorize o mouse e o teclado no portal do sistema.');
+      }
+      this.streams = [{ node: stream[0], size: stream[1].size.value }];
+      this.session = session;
+      return true;
+    } catch (error) {
+      if (this.controller === controller) this.close();
+      throw error;
+    }
   }
 
-  _stream(displayId) {
-    const d = findDisplay(displayId);
-    return this.streams.find(s => s.pos[0] === d.bounds.x && s.pos[1] === d.bounds.y) || this.streams[0];
-  }
-
-  move(nx, ny, displayId) {
+  move(nx, ny) {
     if (!this.session) return;
-    const s = this._stream(displayId);
+    const s = this.streams[0];
     if (s && s.size) {
       this.rd.NotifyPointerMotionAbsolute(this.session, {}, s.node, nx * s.size[0], ny * s.size[1]).catch(() => {});
     }
@@ -157,32 +185,36 @@ class PortalBackend {
     if (k) this.rd.NotifyKeyboardKeycode(this.session, {}, k, down ? 1 : 0).catch(() => {});
   }
   async type(text) {
-    if (!this.session || !text) return;
+    const session = this.session;
+    if (!session || !text) return;
     for (const ch of text) {
+      if (this.session !== session) return;
       const ks = charToKeysym(ch);
-      await this.rd.NotifyKeyboardKeysym(this.session, {}, ks, 1).catch(() => {});
-      await this.rd.NotifyKeyboardKeysym(this.session, {}, ks, 0).catch(() => {});
+      await this.rd.NotifyKeyboardKeysym(session, {}, ks, 1).catch(() => {});
+      if (this.session !== session) return;
+      await this.rd.NotifyKeyboardKeysym(session, {}, ks, 0).catch(() => {});
     }
   }
   close() {
-    if (this.session && this.bus) {
-      const m = new this.dbus.Message({ destination: 'org.freedesktop.portal.Desktop', path: this.session, interface: 'org.freedesktop.portal.Session', member: 'Close' });
-      this.bus.call(m).catch(() => {});
-    }
-    this.session = null; this.starting = null;
+    const { bus, portalSession, controller } = this;
+    this.session = this.starting = this.portalSession = this.bus = this.controller = null;
+    this.streams = [];
+    controller?.abort();
+    if (bus && portalSession) this._closePortalObject(bus, portalSession, 'Session');
+    bus?.disconnect();
   }
 }
 
 // ---------------- Controlador com rastreio de teclas pressionadas ----------------
 class InputController {
-  constructor(store) {
-    this.store = store;
+  constructor() {
     this.backend = null;
     this.error = null;
     this.pressedKeys = new Set();
     this.pressedButtons = new Set();
     try {
-      this.backend = isWayland ? new PortalBackend(store) : new LibnutBackend();
+      this.backend = isWayland ? new PortalBackend() : new LibnutBackend();
+      this.backend.onClosed = () => { this.releaseAll(); this.onClosed?.(); };
     } catch (e) {
       this.error = e.message;
     }

@@ -12,6 +12,7 @@ class NoticeManager {
     this.icon = icon;
     this.data = new Map();      // webContents.id -> payload
     this.resolvers = new Map(); // webContents.id -> resolve
+    this.requests = new Map();
     this.infos = [];            // janelas de aviso empilhadas
     ipcMain.handle('notice:data', (e) => this.data.get(e.sender.id) || null);
     ipcMain.handle('notice:respond', (e, value) => {
@@ -57,7 +58,7 @@ class NoticeManager {
     return w;
   }
 
-  request(payload) {
+  request(payload, owner) {
     const wa = screen.getPrimaryDisplay().workArea;
     const width = 480, height = 560;
     return new Promise((resolve) => {
@@ -65,8 +66,17 @@ class NoticeManager {
         width, height, focus: true,
         x: Math.round(wa.x + (wa.width - width) / 2), y: Math.round(wa.y + Math.max(20, (wa.height - height) / 2.6))
       });
+      const key = `${owner.id}:${payload.id}`;
+      this.requests.set(key, w);
+      const timeout = setTimeout(() => w.close(), (payload.timeout || 45) * 1000 + 500);
+      w.once('closed', () => { clearTimeout(timeout); this.requests.delete(key); });
       this.resolvers.set(w.webContents.id, resolve);
     });
+  }
+
+  dismissRequest(owner, id) {
+    const w = this.requests.get(`${owner.id}:${id}`);
+    if (w && !w.isDestroyed()) w.close();
   }
 
   info(payload) {

@@ -47,6 +47,7 @@
             ${[['control', 'mouse', 'Controlar mouse e teclado'], ['files', 'folder', 'Transferir arquivos'], ['clipboard', 'clipboard', 'Área de transferência'], ['drawing', 'pen', 'Desenhar na tela']].map(([k, ic, lab]) =>
               `<label class="perm"><span class="switch"><input type="checkbox" data-p="${k}" ${d.perms[k] ? 'checked' : ''}><span></span></span>${lab}</label>`).join('')}
           </div>
+          ${d.wayland ? '<div class="sec-note">No Plasma, escolha uma tela inteira no seletor do sistema. Se permitir o controle, confirme o mouse e o teclado e escolha a mesma tela no segundo pedido.</div>' : ''}
           <div class="actions nodrag">
             <button class="btn danger" id="deny">${icon('x')}Recusar</button>
             <button class="btn accept" id="accept">${icon('check')}Aceitar acesso</button>

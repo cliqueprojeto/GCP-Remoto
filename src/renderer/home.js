@@ -251,6 +251,7 @@
     tick(); clearInterval(sessionTimer); sessionTimer = setInterval(tick, 1000);
     $('#host-chat-log').innerHTML = '';
   });
+  Host.on('perms', (perms) => { $('#inc-control').checked = perms.control; });
   Host.on('session-end', (reason) => {
     $('#incoming-bar').classList.add('hidden');
     $('#host-chat').classList.add('hidden');

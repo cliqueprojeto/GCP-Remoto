@@ -72,3 +72,110 @@ test('ajuste de banda inicial só altera o vídeo e cobre codecs sem fmtp', () =
   assert.match(out, /a=fmtp:102 profile-level-id=42e01f;x-google-start-bitrate=2500/);
   assert.match(out, /a=fmtp:111 minptime=10\r\n/);
 });
+
+test('transporte tolera perda temporária e encerra após falha persistente', () => {
+  const timers = new Map();
+  const { GProto } = loadRenderer('proto.js', {
+    setTimeout(fn, delay) { const id = Symbol(); timers.set(id, { fn, delay }); return id; },
+    clearTimeout(id) { timers.delete(id); }
+  });
+  const pc = Object.assign(new EventTarget(), { connectionState: 'connected', iceConnectionState: 'connected' });
+  let failures = 0;
+  const dispose = GProto.watchTransport(pc, () => failures++);
+  pc.iceConnectionState = 'disconnected';
+  pc.dispatchEvent(new Event('iceconnectionstatechange'));
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  assert.strictEqual(timers.size, 1);
+  assert.strictEqual(failures, 0);
+
+  pc.iceConnectionState = 'connected';
+  pc.dispatchEvent(new Event('iceconnectionstatechange'));
+  assert.strictEqual(timers.size, 0);
+  assert.strictEqual(failures, 0);
+
+  pc.connectionState = 'disconnected';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  const [{ fn, delay }] = timers.values();
+  assert.strictEqual(delay, 15000);
+  fn();
+  assert.strictEqual(failures, 1);
+  dispose();
+  assert.strictEqual(timers.size, 0);
+
+  pc.connectionState = 'failed';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  assert.strictEqual(failures, 1);
+});
+
+test('pedido Wayland seleciona uma tela e encerra a autorização antiga', async () => {
+  const { EventEmitter } = require('node:events');
+  const inputFile = path.join(__dirname, '..', 'src', 'main', 'input.js');
+  const connections = [];
+  const requests = [];
+  const sessionPath = '/org/freedesktop/portal/desktop/session/test/session';
+  class Variant {
+    constructor(_type, value) { this.value = value; }
+  }
+  const dbus = {
+    Variant,
+    Message: class { constructor(data) { Object.assign(this, data); } },
+    sessionBus() {
+      const bus = Object.assign(new EventEmitter(), {
+        name: ':1.123',
+        _addMatch: async () => {},
+        _removeMatch: async () => {},
+        disconnect() { this.disconnected = true; },
+        async call(message) { requests.push(message); },
+        async getProxyObject(_service, objectPath) {
+          return { getInterface: () => objectPath === sessionPath ? portalSession : portal };
+        }
+      });
+      const portalSession = new EventEmitter();
+      const respond = (method, options, body) => {
+        requests.push({ method, options });
+        const path = '/org/freedesktop/portal/desktop/request/1_123/' + options.handle_token.value;
+        queueMicrotask(() => bus.emit('message', { path, body }));
+        return Promise.resolve();
+      };
+      const portal = {
+        CreateSession: opts => respond('CreateSession', opts, [0, { session_handle: new Variant('o', sessionPath) }]),
+        SelectDevices: (_session, opts) => respond('SelectDevices', opts, [0, {}]),
+        SelectSources: (_session, opts) => respond('SelectSources', opts, [0, {}]),
+        Start: (_session, _parent, opts) => respond('Start', opts, [0, {
+          devices: new Variant('u', 3),
+          streams: new Variant('a(ua{sv})', [[42, { size: new Variant('(ii)', [1920, 1080]) }]])
+        }]),
+        async NotifyPointerMotionAbsolute(...args) { requests.push({ motion: args }); }
+      };
+      connections.push({ bus, portalSession });
+      return bus;
+    }
+  };
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(inputFile, 'utf8'), {
+    module, AbortController,
+    process: { platform: 'linux', env: { XDG_SESSION_TYPE: 'wayland' } },
+    require: (name) => ({ electron: {}, './keymap': {}, 'dbus-next': dbus })[name]
+  }, { filename: inputFile });
+  const input = new module.exports.InputController();
+  await input.prepare();
+  assert.strictEqual(requests.find(r => r.method === 'SelectSources').options.multiple.value, false);
+  input.handle({ t: 'mm', x: 0.5, y: 0.25 });
+  const { motion } = requests.at(-1);
+  assert.strictEqual(motion[0], sessionPath);
+  assert.strictEqual(motion[2], 42);
+  assert.strictEqual(motion[3], 960);
+  assert.strictEqual(motion[4], 270);
+
+  input.close();
+  assert.strictEqual(requests.at(-1).member, 'Close');
+  assert.strictEqual(connections[0].bus.disconnected, true);
+  await input.prepare();
+  let revoked = 0;
+  input.onClosed = () => revoked++;
+  connections[0].portalSession.emit('Closed');
+  assert.strictEqual(revoked, 0);
+  connections[1].portalSession.emit('Closed');
+  assert.strictEqual(revoked, 1);
+  assert.strictEqual(connections[1].bus.disconnected, true);
+});

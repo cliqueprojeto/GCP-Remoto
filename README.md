@@ -37,7 +37,7 @@ Sem cadastro, sem anúncios e sem limite de tempo. Tudo vem dentro do próprio i
 
 | Versão | Destaques |
 |---|---|
-| **1.4.1** | Melhorias no compartilhamento no KDE Plasma (Wayland), na recuperação de conexões e na liberação de sessões interrompidas. |
+| **1.4.2** | Melhorias no compartilhamento no KDE Plasma (Wayland), na recuperação de conexões e na liberação de sessões interrompidas. |
 | **1.4.0** | **Agora no macOS** (Apple Silicon e Intel): controle, tela, voz, desenho e arquivos entre Mac, Windows e Linux nos dois sentidos; **Cmd funciona como Ctrl** ao controlar Windows ou Linux; cada versão testada aberta nos quatro sistemas antes de publicar |
 | **1.3.0** | **Conversa por voz** com cancelamento de eco e redução de ruído; desenhos que **desvanecem sozinhos**; desenhos por cima no KDE Wayland; barra da sessão em tela cheia que abre ao clicar |
 | **1.2.0** | **Ctrl+C / Ctrl+V direto entre computadores**, com janela de progresso e "Colar na Área de Trabalho" |

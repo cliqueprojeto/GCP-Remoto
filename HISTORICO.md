@@ -1,5 +1,11 @@
 # Histórico de versões
 
+## 1.4.2
+
+- Versão consolidada com as melhorias da série 1.4 no compartilhamento remoto com BigLinux, Manjaro e Arch Linux no KDE Plasma (Wayland).
+- O cliente confirma que o canal está pronto antes de receber a resposta de acesso. Isso evita perder o aviso de computador ocupado quando dois pedidos chegam juntos.
+- A publicação confere se a tag aponta para o commit que gerou os instaladores testados de Linux, Windows e macOS.
+
 ## 1.4.1
 
 - **BigLinux, Manjaro e Arch Linux com KDE Plasma (Wayland):** o compartilhamento abre diretamente o seletor do sistema. Escolha uma tela inteira. Se o aplicativo pedir permissão para controlar mouse e teclado, selecione a mesma tela no segundo pedido.

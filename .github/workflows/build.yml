@@ -222,4 +222,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.release.outputs.tag }}
-        run: gh release edit "$TAG" --draft=false
+        run: |
+          set -euo pipefail
+          COMMIT_API="repos/$GH_REPO/commits/$TAG"
+          if ! SHA=$(gh api "$COMMIT_API" --jq .sha 2>/dev/null); then
+            gh api --method POST "repos/$GH_REPO/git/refs" --silent \
+              -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+            SHA=$(gh api "$COMMIT_API" --jq .sha)
+          fi
+          if [ "$SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::A tag $TAG aponta para $SHA, mas os instaladores foram gerados com $GITHUB_SHA."
+            exit 1
+          fi
+          gh release edit "$TAG" --draft=false

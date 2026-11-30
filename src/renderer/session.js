@@ -75,11 +75,16 @@
       clearTimeout(S.signalingTimer);
       if (S.conn) { if (S.accepted) openAuxChannels(); return; }
       $('#cv-text').textContent = 'Estabelecendo conexão segura…';
-      const conn = S.conn = peer.connect(remoteId, { reliable: true, serialization: 'binary', metadata: { v: PROTO_VERSION } });
+      const conn = S.conn = peer.connect(remoteId, { reliable: true, serialization: 'binary', metadata: { v: PROTO_VERSION, readyHandshake: true } });
       const lost = () => {
         if (current()) fail('Conexão encerrada', 'O canal de controle foi interrompido. Você pode tentar reconectar.');
       };
       S.stopWatchingData = GProto.watchTransport(conn.peerConnection, lost);
+      conn.on('open', () => {
+        if (!current() || S.hello) return;
+        send({ t: 'ready' });
+        S.readyTimer = setInterval(() => send({ t: 'ready' }), 1000);
+      });
       conn.on('data', (m) => { if (current()) onMessage(m, peer).catch(() => lost()); });
       conn.on('close', lost);
       conn.on('error', lost);
@@ -173,6 +178,7 @@
     const peer = S.peer;
     S.peer = null;
     clearTimeout(S.connectTimer);
+    clearInterval(S.readyTimer);
     clearTimeout(S.authTimer);
     clearInterval(S.authHeartbeat);
     clearTimeout(S.videoTimer);
@@ -254,6 +260,7 @@
     switch (m.t) {
       case 'hello': {
         clearTimeout(S.connectTimer);
+        clearInterval(S.readyTimer);
         const first = !S.hello;
         S.hello = m;
         $('#who-name').textContent = S.params.name !== S.params.id ? S.params.name : m.name;

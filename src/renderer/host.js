@@ -124,20 +124,31 @@
         });
         return;
       }
-      let attempts = 0, challenge = null, processing = false, closing = false;
+      let attempts = 0, challenge = null, processing = false, greeting = false, terminal = null;
       let authHeartbeat, lastAuthPing;
       const requestId = GDraw.uid();
-      const current = () => conn.open && !closing;
+      const current = () => conn.open && !terminal;
       const reject = (message) => {
         if (!current()) return;
-        closing = true;
+        terminal = message;
         conn.send(message);
-        setTimeout(() => conn.close(), 400);
+        setTimeout(() => conn.close(), 2500);
       };
       const busy = () => reject({ t: 'busy', name: this.settings.displayName });
       const sendHello = async () => {
-        challenge = await gcp.invoke('auth:challenge');
-        if (current()) conn.send({ t: 'hello', v: PROTO_VERSION, authHeartbeat: true, nonce: challenge.nonce, salt: challenge.salt, name: this.settings.displayName, os: this.info.platform, osLabel: this.info.osLabel });
+        if (greeting) return;
+        greeting = true;
+        try {
+          challenge ??= await gcp.invoke('auth:challenge');
+          if (current()) conn.send({ t: 'hello', v: PROTO_VERSION, authHeartbeat: true, nonce: challenge.nonce, salt: challenge.salt, name: this.settings.displayName, os: this.info.platform, osLabel: this.info.osLabel });
+        } finally { greeting = false; }
+      };
+      const greet = () => {
+        if (!conn.open) return;
+        if (terminal) { conn.send(terminal); return; }
+        if (processing || this.session?.conn === conn) return;
+        if (this.session || this.pending || this.waylandSelection) return busy();
+        sendHello().catch(() => conn.close());
       };
       const stop = () => {
         clearTimeout(deadline);
@@ -149,12 +160,11 @@
         if (this.session?.conn === conn) this.end('O outro lado encerrou a sessão.');
       };
       const deadline = setTimeout(() => { stop(); conn.close(); }, 120000);
-      conn.on('open', () => {
-        if (this.session || this.pending || this.waylandSelection) return busy();
-        sendHello().catch(() => conn.close());
-      });
+      conn.on('open', () => { if (!conn.metadata?.readyHandshake) greet(); });
       conn.on('data', async (msg) => {
-        if (!current() || !msg || typeof msg !== 'object') return;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.t === 'ready') { greet(); return; }
+        if (!current()) return;
         if (msg.t === 'bye') { stop(); conn.close(); return; }
         if (msg.t === 'ping') {
           lastAuthPing = Date.now();
@@ -185,7 +195,7 @@
             attempts++;
             const failure = { t: 'auth-fail', reason: res.locked ? `Muitas tentativas. Aguarde ${res.locked}s.` : 'Senha incorreta.', locked: res.locked || 0 };
             if (attempts >= 3 || res.locked) reject(failure);
-            else { conn.send(failure); await sendHello(); }
+            else { challenge = null; conn.send(failure); await sendHello(); }
             return;
           }
           const perms = res.kind === 'request' || this.settings.security.askEvenWithPassword
